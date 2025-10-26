@@ -1,0 +1,270 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy.fft import fft, fftfreq
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import accuracy_score, classification_report
+from xgboost import XGBClassifier
+import tensorflow as tf
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import LSTM, Dense
+import os
+
+# --- 1. EEE Simulation: Generate Synthetic Waveform Data ---
+print("Step 1: Generating synthetic inverter data...")
+
+# --- Parameters ---
+N_SAMPLES_PER_CLASS = 2000  # Number of waveform snippets for each class
+N_POINTS = 512          # Data points per snippet (power of 2 is good for FFT)
+F_FUNDAMENTAL = 60.0    # 60 Hz fundamental frequency
+T_SAMPLING = 1.0 / (F_FUNDAMENTAL * 32) # Sampling period (32x oversampling)
+
+def generate_waveform(label):
+    """
+    Generates a single waveform snippet based on its health label.
+    This creates our "ground truth" data.
+    """
+    # Create the time axis for this snippet
+    x_time = np.linspace(0.0, N_POINTS * T_SAMPLING, N_POINTS, endpoint=False)
+    
+    # Start with a "perfect" 10A (amplitude) fundamental sine wave
+    y_perfect = 10 * np.sin(F_FUNDAMENTAL * 2.0 * np.pi * x_time)
+    
+    # Add practical noise to all signals
+    noise = np.random.normal(0, 0.2, N_POINTS) # 0.2A std dev noise
+    
+    if label == 'healthy':
+        # Healthy inverters are mostly clean + noise
+        y_final = y_perfect + noise
+        
+    elif label == 'cap_fault':
+        # Failing capacitors often introduce low-order harmonics (3rd, 5th)
+        y_harmonic = (
+            3 * np.sin(3 * F_FUNDAMENTAL * 2.0 * np.pi * x_time + np.pi/4) +
+            2 * np.sin(5 * F_FUNDAMENTAL * 2.0 * np.pi * x_time + np.pi/2)
+        )
+        y_final = y_perfect + y_harmonic + noise
+        
+    elif label == 'switch_fault':
+        # Failing IGBTs/MOSFETs can cause high-order "spray" harmonics
+        y_harmonic = (
+            2.5 * np.sin(7 * F_FUNDAMENTAL * 2.0 * np.pi * x_time + np.pi/3) +
+            2 * np.sin(11 * F_FUNDAMENTAL * 2.0 * np.pi * x_time + np.pi/5)
+        )
+        y_final = y_perfect + y_harmonic + noise
+        
+    return y_final, label
+
+# Create the full dataset
+raw_data = []
+raw_data.extend([generate_waveform('healthy') for _ in range(N_SAMPLES_PER_CLASS)])
+raw_data.extend([generate_waveform('cap_fault') for _ in range(N_SAMPLES_PER_CLASS)])
+raw_data.extend([generate_waveform('switch_fault') for _ in range(N_SAMPLES_PER_CLASS)])
+
+np.random.shuffle(raw_data)
+print(f"Generated {len(raw_data)} total waveform samples.")
+
+# --- 2. Part 1 (Diagnostics): Power Quality Analysis & Classifier ---
+print("\nStep 2: Building Diagnostic Classifier (XGBoost)...")
+
+def get_harmonic_features(y_waveform):
+    """
+    Analyzes a waveform using FFT to extract power quality features.
+    This is the core of our DSP analysis.
+    """
+    # Compute the Fast Fourier Transform (FFT)
+    yf = fft(y_waveform)
+    xf = fftfreq(N_POINTS, T_SAMPLING) # Get the frequency bins
+    
+    # Get positive frequencies only (0 to Nyquist)
+    mask = (xf >= 0)
+    xf = xf[mask]
+    yf = 2.0 / N_POINTS * np.abs(yf[mask]) # Get magnitude
+    
+    features = {}
+    
+    # Find fundamental peak magnitude
+    fundamental_idx = np.argmin(np.abs(xf - F_FUNDAMENTAL))
+    features['f_mag'] = yf[fundamental_idx]
+    
+    # Find magnitudes of key harmonics (3rd, 5th, 7th, 9th, 11th)
+    harmonic_power_sq = 0.0
+    for n_harmonic in [3, 5, 7, 9, 11]:
+        freq = F_FUNDAMENTAL * n_harmonic
+        idx = np.argmin(np.abs(xf - freq))
+        mag = yf[idx]
+        features[f'h{n_harmonic}_mag'] = mag
+        harmonic_power_sq += mag**2
+    
+    # Calculate Total Harmonic Distortion (THD)
+    # THD = (sqrt(sum(all harmonic magnitudes^2))) / (fundamental magnitude)
+    if features['f_mag'] == 0:
+        features['thd'] = 0.0
+    else:
+        features['thd'] = np.sqrt(harmonic_power_sq) / features['f_mag']
+    
+    return features
+
+# --- Create the feature dataset for classification ---
+print("Extracting features using FFT...")
+feature_list = []
+label_list = []
+for y_wave, label in raw_data:
+    feature_list.append(get_harmonic_features(y_wave))
+    label_list.append(label)
+
+df_features = pd.DataFrame(feature_list)
+df_labels = pd.Series(label_list, name='label')
+
+# --- Train the XGBoost Classifier ---
+print("Training XGBoost Classifier...")
+X_train, X_test, y_train, y_test = train_test_split(
+    df_features, df_labels, test_size=0.3, random_state=42, stratify=df_labels
+)
+
+# XGBoost needs integer labels (0, 1, 2)
+label_map = {'healthy': 0, 'cap_fault': 1, 'switch_fault': 2}
+y_train_xgb = y_train.map(label_map)
+y_test_xgb = y_test.map(label_map)
+
+classifier = XGBClassifier(
+    n_estimators=100,
+    learning_rate=0.1,
+    # use_label_encoder=False, # <-- FIX: This parameter is deprecated and not needed.
+    eval_metric='mlogloss',
+    random_state=42,
+    n_jobs=-1
+)
+classifier.fit(X_train, y_train_xgb)
+
+# --- Evaluate the Classifier ---
+y_pred_xgb = classifier.predict(X_test)
+print("\n--- Classifier Evaluation ---")
+print(f"Accuracy: {accuracy_score(y_test_xgb, y_pred_xgb):.4f}")
+print(classification_report(y_test_xgb, y_pred_xgb, target_names=label_map.keys()))
+
+# --- 3. Part 2 (Prognostics): Waveform Forecaster (LSTM) ---
+print("\nStep 3: Building Prognostic Forecaster (LSTM)...")
+
+# We will ONLY train on HEALTHY data.
+# The goal is for the model to learn what a "perfect" wave looks like.
+healthy_waveforms = np.array([y for y, label in raw_data if label == 'healthy'])
+
+# Normalize data (critically important for Neural Networks)
+scaler = StandardScaler()
+# --- FIX ---
+# OLD: healthy_waveforms_scaled = scaler.fit_transform(healthy_waveforms.T).T
+# This was treating 2000 samples as 2000 features.
+# NEW: Reshape to (N_SAMPLES * N_POINTS, 1) to treat all points as one single feature.
+data_for_scaling = healthy_waveforms.reshape(-1, 1)
+data_scaled = scaler.fit_transform(data_for_scaling)
+# Reshape back to the original (N_SAMPLES, N_POINTS)
+healthy_waveforms_scaled = data_scaled.reshape(healthy_waveforms.shape)
+
+# Create sequences: Give the model [y_1...y_50] and teach it to predict [y_51]
+LOOK_BACK = 50
+X_lstm, y_lstm = [], []
+
+for wave in healthy_waveforms_scaled:
+    for i in range(len(wave) - LOOK_BACK):
+        X_lstm.append(wave[i:(i + LOOK_BACK)])
+        y_lstm.append(wave[i + LOOK_BACK])
+
+X_lstm = np.array(X_lstm)
+y_lstm = np.array(y_lstm)
+
+# Reshape for Keras: [num_samples, num_timesteps, num_features]
+X_lstm = np.reshape(X_lstm, (X_lstm.shape[0], X_lstm.shape[1], 1))
+
+print(f"Created {X_lstm.shape[0]} sequences for LSTM training.")
+
+# --- Define and Train the LSTM Model ---
+print("Training LSTM... (This may take a few minutes)")
+model_lstm = Sequential()
+# --- FIX: Use tf.keras.Input layer for modern Keras ---
+model_lstm.add(tf.keras.Input(shape=(LOOK_BACK, 1)))
+model_lstm.add(LSTM(50, activation='relu')) # No input_shape here
+model_lstm.add(Dense(1)) # Output is 1 predicted point
+model_lstm.compile(optimizer='adam', loss='mse') # Mean Squared Error is good for regression
+
+# Use only 10% of data for validation during training
+model_lstm.fit(X_lstm, y_lstm, epochs=10, batch_size=64, validation_split=0.1, verbose=1)
+
+# --- 4. Visualize Results ---
+print("\nStep 4: Generating and saving plots...")
+
+# --- Plot 1: Waveform Examples (The "Ground Truth") ---
+plt.figure(figsize=(15, 6))
+plt.subplot(1, 3, 1)
+plt.plot(generate_waveform('healthy')[0][:100])
+plt.title('Healthy Waveform (w/ Noise)')
+plt.grid(True)
+plt.subplot(1, 3, 2)
+plt.plot(generate_waveform('cap_fault')[0][:100])
+plt.title('Capacitor Fault (w/ 3rd, 5th Harmonics)')
+plt.grid(True)
+plt.subplot(1, 3, 3)
+plt.plot(generate_waveform('switch_fault')[0][:100])
+plt.title('Switch Fault (w/ 7th, 11th Harmonics)')
+plt.grid(True)
+plt.tight_layout()
+plt.savefig('waveforms.png')
+print("Saved waveforms.png")
+
+# --- Plot 2: Power Quality Analysis (FFT Spectrum) ---
+healthy_features = get_harmonic_features(generate_waveform('healthy')[0])
+faulty_features = get_harmonic_features(generate_waveform('cap_fault')[0])
+
+plt.figure(figsize=(12, 5))
+ax1 = plt.subplot(1, 2, 1)
+plt.bar(healthy_features.keys(), healthy_features.values())
+plt.title('Healthy FFT Spectrum')
+plt.xlabel('Feature')
+plt.ylabel('Normalized Magnitude')
+plt.xticks(rotation=45)
+
+plt.subplot(1, 2, 2, sharey=ax1)
+plt.bar(faulty_features.keys(), faulty_features.values())
+plt.title('Capacitor Fault FFT Spectrum')
+plt.xlabel('Feature')
+plt.xticks(rotation=45)
+plt.tight_layout()
+plt.savefig('fft_analysis.png')
+print("Saved fft_analysis.png")
+
+# --- Plot 3: Predicted Power Quality (LSTM Forecast) ---
+# Seed the model with real data and let it predict the future
+test_wave_scaled = healthy_waveforms_scaled[0]
+seed = test_wave_scaled[:LOOK_BACK]
+predicted_wave_scaled = []
+
+current_input = seed.reshape((1, LOOK_BACK, 1))
+
+for _ in range(N_POINTS - LOOK_BACK): # Predict the rest of the wave
+    # Predict the next point
+    pred = model_lstm.predict(current_input, verbose=0)
+    predicted_wave_scaled.append(pred[0][0])
+    
+    # Update the input: drop first point, append new prediction
+    new_input = np.append(current_input[0][1:], pred)
+    current_input = new_input.reshape((1, LOOK_BACK, 1))
+
+# Un-scale the data for plotting
+predicted_wave = scaler.inverse_transform(np.array(predicted_wave_scaled).reshape(-1, 1)).flatten()
+test_wave_unscaled = scaler.inverse_transform(test_wave_scaled.reshape(-1, 1)).flatten()
+
+print("Plotting LSTM prediction...")
+plt.figure(figsize=(12, 6))
+plt.plot(test_wave_unscaled, label='Actual Healthy Waveform', color='blue', linewidth=2)
+plt.plot(range(LOOK_BACK, N_POINTS), predicted_wave, label='LSTM Predicted Waveform', color='red', linestyle='--')
+plt.title('Prognostics: LSTM Prediction vs. Actual Waveform')
+plt.xlabel('Time Step')
+plt.ylabel('Current (A)')
+plt.legend()
+plt.grid(True)
+plt.savefig('lstm_prediction.png')
+print("Saved lstm_prediction.png")
+
+print("\nProject complete. All plots saved to disk.")
+
